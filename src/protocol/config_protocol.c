@@ -266,7 +266,13 @@ static void process_command(const char *command,
         backup_snapshot_ready = false;
         client_active = true;
         last_client_activity_us = time_us_32();
-        printf("@CFG HELLO FlightCode 3 PICO2_W %s\n", FLIGHTCODE_VERSION);
+#if defined(CYW43_WL_GPIO_LED_PIN)
+        const char *board_model = "PICO2_W";
+#else
+        const char *board_model = "PICO2";
+#endif
+        printf("@CFG HELLO FlightCode 3 " BACKUP_BOARD " %s %s\n",
+               FLIGHTCODE_VERSION, board_model);
         printf("@CFG CAPABILITIES PIDS MOTOR_TEST TELEMETRY MOTOR_PROTOCOL MAIN_LOOP "
                "BOARD_ALIGNMENT MOTOR_DIRECTION MOTOR_IDLE RATES "
                "FEEDFORWARD TPA FILTERS GYRO_CALIBRATION FLIGHT_LOG PID_SIM DFU REBOOT SETTINGS_BACKUP "

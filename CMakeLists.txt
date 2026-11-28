@@ -31,7 +31,7 @@ include(pico_sdk_import.cmake)
 
 project(FlightCodePI C CXX ASM)
 
-set(FLIGHTCODE_VERSION "1.6.4")
+set(FLIGHTCODE_VERSION "1.6.5")
 
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
