@@ -3,6 +3,7 @@
 
 #include "main.h"
 #include "boot_arm_guard.h"
+#include "arm_failsafe.h"
 #include "loop_deadline.h"
 
 #include "pico/stdlib.h"
@@ -47,7 +48,7 @@ static int8_t yaw_percent = 0;
 static int8_t roll_percent = 0;
 static int8_t pitch_percent = 0;
 static rate_controller_output_t rate_output;
-static bool arm_switch_was_low;
+static arm_failsafe_t failsafe;
 static boot_arm_guard_t boot_arm_guard;
 static bool status_led_available;
 static bool status_led_on;
@@ -240,7 +241,34 @@ static void flight_control_step(const sbus_frame_t *receiver,
         stop_all_escs(escs);
         return;
     }
-    if (!receiver->signal_valid) {
+    const bool link_valid = receiver->signal_valid;
+    uint8_t throttle_channel, roll_channel, pitch_channel, yaw_channel;
+    get_primary_channels(&throttle_channel, &roll_channel,
+                         &pitch_channel, &yaw_channel);
+    uint8_t throttle_percent = 0u;
+    if (link_valid) {
+        const uint16_t throttle_us = receiver->channel_us[throttle_channel];
+        if (throttle_us >= THROTTLE_MAX_US) {
+            throttle_percent = 100u;
+        } else if (throttle_us > THROTTLE_MIN_US) {
+            throttle_percent = (uint8_t)(
+                ((uint32_t)(throttle_us - THROTTLE_MIN_US) * 100u) /
+                (THROTTLE_MAX_US - THROTTLE_MIN_US));
+        }
+    }
+
+    const flight_settings_t *settings = flight_settings_get();
+    const bool arm_switch = receiver_mode_active(
+        receiver, settings->arm_channel,
+        settings->arm_min_us, settings->arm_max_us);
+    arm_failsafe_update_switch(&failsafe, link_valid, arm_switch);
+    const arm_failsafe_stage_t failsafe_stage = arm_failsafe_update(
+        &failsafe, escs_armed, link_valid, (float)throttle_percent,
+        time_us_32());
+    if (failsafe_stage == ARM_FAILSAFE_STAGE2 ||
+        (!link_valid && failsafe_stage == ARM_FAILSAFE_NONE)) {
+        /* Stage 2 (link lost beyond the guard time) or no link while
+         * disarmed: motors stay off. */
         rate_controller_update(imu, false, 0u, 0, 0, 0, &rate_output);
         uint8_t reason = FLIGHT_LOG_FLAG_STOP_RX_LOSS;
         reason |= receiver->failsafe
@@ -250,50 +278,39 @@ static void flight_control_step(const sbus_frame_t *receiver,
         return;
     }
 
-    uint8_t throttle_channel, roll_channel, pitch_channel, yaw_channel;
-    get_primary_channels(&throttle_channel, &roll_channel,
-                         &pitch_channel, &yaw_channel);
-    yaw_percent = stick_us_to_percent(receiver->channel_us[yaw_channel]);
-    roll_percent = stick_us_to_percent(receiver->channel_us[roll_channel]);
-    pitch_percent = stick_us_to_percent(receiver->channel_us[pitch_channel]);
-
-    const uint16_t throttle_us = receiver->channel_us[throttle_channel];
-    uint8_t throttle_percent = 0u;
-
-    if (throttle_us >= THROTTLE_MAX_US) {
-        throttle_percent = 100u;
-    } else if (throttle_us > THROTTLE_MIN_US) {
-        throttle_percent = (uint8_t)(
-            ((uint32_t)(throttle_us - THROTTLE_MIN_US) * 100u) /
-            (THROTTLE_MAX_US - THROTTLE_MIN_US));
+    const bool failsafe_stage1 = failsafe_stage == ARM_FAILSAFE_STAGE1;
+    if (failsafe_stage1) {
+        /* Stage 1: sticks centred, last valid throttle held. */
+        yaw_percent = roll_percent = pitch_percent = 0;
+        throttle_percent = (uint8_t)failsafe.held_throttle_percent;
+    } else {
+        yaw_percent = stick_us_to_percent(receiver->channel_us[yaw_channel]);
+        roll_percent =
+            stick_us_to_percent(receiver->channel_us[roll_channel]);
+        pitch_percent =
+            stick_us_to_percent(receiver->channel_us[pitch_channel]);
     }
-
     escs_throttle_percent = throttle_percent;
-    const flight_settings_t *settings = flight_settings_get();
-    const bool arm_switch = receiver_mode_active(
-        receiver, settings->arm_channel,
-        settings->arm_min_us, settings->arm_max_us);
-    boot_arm_guard_update(&boot_arm_guard, true, arm_switch);
+
+    boot_arm_guard_update(&boot_arm_guard, link_valid, arm_switch);
     if (boot_arm_guard.blocked) {
         rate_controller_update(imu, false, 0u, 0, 0, 0, &rate_output);
         stop_all_escs(escs);
         return;
     }
-    if (!arm_switch) {
-        arm_switch_was_low = true;
-        if (escs_armed) {
-            stop_flight(FLIGHT_LOG_FLAG_STOP_DISARM, escs);
-        }
+    if (!arm_switch && !failsafe_stage1 && escs_armed) {
+        stop_flight(FLIGHT_LOG_FLAG_STOP_DISARM, escs);
     }
 
     const bool simulation = config_protocol_pid_simulation_enabled();
     const bool control_allowed =
         !config_protocol_is_client_active() || simulation;
-    const bool arm_requested = control_allowed && arm_switch;
+    const bool arm_requested =
+        control_allowed && (arm_switch || failsafe_stage1);
     if (!arm_requested) {
         if (!control_allowed && escs_armed) {
             stop_flight(FLIGHT_LOG_FLAG_STOP_DISARM, escs);
-            arm_switch_was_low = false;
+            failsafe.arm_switch_was_low = false;
             return;
         }
         rate_controller_update(imu, false, throttle_percent,
@@ -304,8 +321,9 @@ static void flight_control_step(const sbus_frame_t *receiver,
     }
 
     if (!escs_armed) {
-        if (!arm_switch_was_low ||
-            throttle_percent > ARM_THROTTLE_MAX_PERCENT ||
+        if (!arm_failsafe_may_arm(&failsafe, link_valid, arm_switch,
+                                  (float)throttle_percent,
+                                  (float)ARM_THROTTLE_MAX_PERCENT) ||
             !rate_controller_is_calibrated()) {
             rate_controller_update(imu, false, throttle_percent,
                                    roll_percent, pitch_percent, yaw_percent,
@@ -313,6 +331,7 @@ static void flight_control_step(const sbus_frame_t *receiver,
             stop_all_escs(escs);
             return;
         }
+        arm_failsafe_arm_started(&failsafe);
         escs_armed = true;
         if (!simulation) {
             flight_log_start();
@@ -423,7 +442,7 @@ static void main_loop_step(main_loop_state_t *state)
         if (simulation_was_enabled &&
             !config_protocol_pid_simulation_enabled() && escs_armed) {
             stop_flight(FLIGHT_LOG_FLAG_STOP_DISARM, state->escs);
-            arm_switch_was_low = false;
+            failsafe.arm_switch_was_low = false;
         }
     }
     if (config_protocol_esc_passthrough_active()) return;
@@ -518,7 +537,7 @@ int main(void)
     imu_init(flight_settings_get()->gyro_rate_hz);
     rate_controller_init();
     flight_log_init();
-    arm_switch_was_low = false;
+    arm_failsafe_reset(&failsafe);
 
     main_loop_state_init(&loop);
 

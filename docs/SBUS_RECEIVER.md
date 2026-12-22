@@ -56,10 +56,21 @@ The Configurator receiver page shows the measured channel values.
 FlightCodePI only arms when all of the following are true:
 
 1. A valid SBUS signal is present and failsafe is inactive.
-2. CH6 has first been observed in its low position.
+2. CH6 has been observed in its low position on a valid link since the last
+   arm attempt and since the last signal loss.
 3. Throttle is at or below 5%.
 4. IMU calibration is complete.
 5. The Configurator is disconnected, except during protected PID simulation.
+
+## Signal loss failsafe
+
+The link is lost after 100 ms without valid frames or when the receiver
+reports failsafe. While armed, FlightCodePI first enters stage 1 for 0.9 s
+(about 1 s after the last good frame): roll, pitch and yaw are centred and the
+last valid throttle is held, so a short glitch does not drop the craft. If the
+link returns with CH6 still high, flight continues. If it is still lost when
+stage 1 expires, stage 2 disarms the motors. After a stage 2 disarm the craft
+never re-arms by itself: lower and raise CH6 again to arm.
 
 Configure receiver failsafe to lower throttle and CH6. Confirm the behavior in
 the Configurator with all propellers removed.
